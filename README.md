@@ -33,15 +33,11 @@ It goes live at `https://prod-db-03.<your-subdomain>.workers.dev`. Change `"name
 
 Any static host works too (GitHub Pages, Netlify and so on): publish the `site/` folder. `site/_headers` uses Cloudflare and Netlify syntax and is ignored elsewhere.
 
-### Search engines
-
-The site asks search engines not to index it (`robots.txt`, an `X-Robots-Tag` header in `_headers`, and a `noindex` meta tag), so it stays out of search results. Remove all three if you want it to be findable.
-
 ## Project layout
 
     site/
       index.html    the whole game
       favicon.svg
-      _headers      noindex and referrer headers
+      _headers      response headers (Cloudflare and Netlify)
       robots.txt
     wrangler.example.jsonc  Cloudflare Workers config template (assets only)
