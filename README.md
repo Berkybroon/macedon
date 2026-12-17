@@ -17,6 +17,12 @@ Something has gone very wrong on `prod-db-03`. Work your way down through five g
 
 Press **Esc** and the game turns into a scrolling `journalctl -f` log. Press **Esc** again to come back.
 
+## Made by
+
+Built by [Doohickey Digital](https://doohickeydigital.co.uk). If it got you through a slow afternoon, you can [buy me a coffee on Ko-fi](https://ko-fi.com/doohickeyjack).
+
+In the game, the same links show up in the login banner like a server's message of the day (type `motd` to see them again).
+
 ## Run it locally
 
 Open `site/index.html` in a browser. That's it.

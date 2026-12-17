@@ -15,6 +15,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 ui-monospace,
 #logv{display:none;background:var(--bg)}
 body.panic #term{display:none}body.panic #logv{display:block}
 .d{color:var(--dim)}.o{color:var(--ok)}.w{color:var(--warn)}.e{color:var(--err)}.h{color:var(--hi)}.a{color:var(--acc)}
+#out a{color:var(--acc);text-decoration:none}#out a:hover{text-decoration:underline}
 #line{display:flex;gap:0}
 #in{flex:1;background:transparent;border:0;outline:0;color:var(--hi);font:inherit;padding:0;margin:0;caret-color:var(--ink)}
 #pr{white-space:pre}
@@ -108,9 +109,15 @@ function score(){return S.kills*10+(S.L-1)*50+(S.won?250:0)}
 function bestScore(){try{return+localStorage.getItem(BEST)||0}catch(e){return 0}}
 function setBest(){try{if(score()>bestScore())localStorage.setItem(BEST,score())}catch(e){}}
 
+const LINK=(u,t)=>`<a href="${u}" target="_blank" rel="noopener">${esc(t||u.replace(/^https:\/\//,''))}</a>`;
+function motd(){
+ print(`<span class="d"> * Managed by:  </span>${LINK('https://doohickeydigital.co.uk')}`);
+ print(`<span class="d"> * Support:     </span>${LINK('https://ko-fi.com/doohickeyjack')}`);
+}
 function banner(){
  const t=new Date();
  P(`Last login: ${t.toDateString()} ${t.toTimeString().slice(0,8)} from 10.0.4.${R(10,240)}`,'d');
+ motd();P(' ');
  P(`Ticket OPS-4471 (P2): storage cluster degraded on ${HOST}.`,'w');
  P(`Work down through vol1 to vol${LAST}, stop runaway processes, then run fsck on the core.`);
  P(`Type 'help' for the maintenance command reference.`,'d');
@@ -152,7 +159,7 @@ const C={
   '  df              volume progress',
   '  tree            map of directories you have visited',
   '  fsck            final repair, run it in the core directory',
-  '  clear  history  login (new session)',
+  '  clear  history  motd  login (new session)',
   '  Esc             switch to log view and back'
  ].forEach((l,i)=>P(l,i?'':'h'))},
  ls(a){
@@ -256,11 +263,13 @@ const C={
   ['Phase 1 - Check blocks and sizes','Phase 2 - Check pathnames','Phase 3 - Check connectivity','Phase 4 - Check reference counts','Phase 5 - Check cyl groups'].forEach(l=>P('** '+l));
   P(`${R(9000,99999)} files, ${R(1e6,9e6)} used, 0 errors. FILE SYSTEM CLEAN`,'o');
   P(`Ticket OPS-4471 resolved. ${S.kills} processes stopped, ${S.turns} ticks, ${score()} pts (best ${bestScore()}).`,'o');
+  print(`<span class="d">Shift saved? Buy the on-call a coffee: </span>${LINK('https://ko-fi.com/doohickeyjack')}`);
   P(`Type 'login' for a new shift.`,'d');
  },
  clear(){out.innerHTML=''},
  history(){S.hist.forEach((h,i)=>P(String(i+1).padStart(5)+'  '+h))},
  whoami(){P(USER)},
+ motd(){motd()},
  uname(){P(`Linux ${HOST} 6.8.0-49-generic #49-Ubuntu SMP x86_64 GNU/Linux`)},
  date(){P(new Date().toString())},
  login(){out.innerHTML='';newGame()},
@@ -344,7 +353,7 @@ setInterval(()=>{if(!document.body.classList.contains('panic')&&Math.random()<.3
 
 // ---------- boot ----------
 try{S=JSON.parse(localStorage.getItem(KEY))}catch(e){S=null}
-if(S&&S.v){P(`Last login: ${new Date().toDateString()} (session restored)`,'d');P(`OPS-4471 in progress: vol${S.L}/${LAST}, mem ${S.mem}/${S.max}M. 'help' for commands.`,'d');if(S.dead)P(`Previous session was closed. Type 'login'.`,'d')}
+if(S&&S.v){P(`Last login: ${new Date().toDateString()} (session restored)`,'d');motd();P(' ');P(`OPS-4471 in progress: vol${S.L}/${LAST}, mem ${S.mem}/${S.max}M. 'help' for commands.`,'d');if(S.dead)P(`Previous session was closed. Type 'login'.`,'d')}
 else newGame();
 prompt();inp.focus();
 }
