@@ -23,8 +23,9 @@ Open `site/index.html` in a browser. That's it.
 
 ## Deploy your own copy
 
-This repo is set up as an assets-only Cloudflare Worker: `wrangler.jsonc` points at `site/` and there is no Worker script.
+This repo is set up as an assets-only Cloudflare Worker: the config points at `site/` and there is no Worker script. Copy the example config first (`wrangler.jsonc` is gitignored, so your own settings stay out of the repo):
 
+    cp wrangler.example.jsonc wrangler.jsonc
     npx wrangler login
     npx wrangler deploy
 
@@ -43,4 +44,4 @@ The site asks search engines not to index it (`robots.txt`, an `X-Robots-Tag` he
       favicon.svg
       _headers      noindex and referrer headers
       robots.txt
-    wrangler.jsonc  Cloudflare Workers config (assets only)
+    wrangler.example.jsonc  Cloudflare Workers config template (assets only)
