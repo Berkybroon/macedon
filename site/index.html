@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ops@prod-db-03: ~</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="robots" content="noindex,nofollow">
+<style>
+:root{--bg:#0d0f10;--ink:#c5c8c6;--dim:#6b7072;--ok:#8fb573;--warn:#d2b06c;--err:#d0757a;--hi:#e8eaea;--acc:#7fa7c9}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 ui-monospace,"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;overflow:hidden}
+#term,#logv{position:fixed;inset:0;overflow-y:auto;padding:8px 10px 14px;white-space:pre-wrap;word-break:break-word}
+#logv{display:none;background:var(--bg)}
+body.panic #term{display:none}body.panic #logv{display:block}
+.d{color:var(--dim)}.o{color:var(--ok)}.w{color:var(--warn)}.e{color:var(--err)}.h{color:var(--hi)}.a{color:var(--acc)}
+#line{display:flex;gap:0}
+#in{flex:1;background:transparent;border:0;outline:0;color:var(--hi);font:inherit;padding:0;margin:0;caret-color:var(--ink)}
+#pr{white-space:pre}
+</style>
+</head>
+<body>
+<div id="term"><div id="out"></div><div id="line"><span id="pr"></span><input id="in" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="command"></div></div>
+<div id="logv"></div>
+<script>
+{
+const $=id=>document.getElementById(id);
+const out=$('out'),inp=$('in'),pr=$('pr'),term=$('term'),logv=$('logv');
+const R=(a,b)=>a+Math.floor(Math.random()*(b-a+1));
+const pick=a=>a[Math.floor(Math.random()*a.length)];
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const KEY='opsterm.v1',BEST='opsterm.best';
+const HOST='prod-db-03',USER='ops',LAST=5;
+
+function print(t,c){const d=document.createElement('div');if(c)d.className=c;d.innerHTML=t;out.appendChild(d);while(out.childNodes.length>600)out.removeChild(out.firstChild);term.scrollTop=term.scrollHeight}
+const P=(t,c)=>print(esc(t),c);
+
+// ---------- world ----------
+const DIRN=['cache','tmp','spool','backups','sessions','lib','run','lock','archive','staging','data','shards','snapshots','queue','journal','wal','index','blobs','export','replica','scratch','old','pgdata','meta'];
+const JUNK=['cache.db','segment.0004','index.bin','state.json','pid.lock','manifest.yml','checkpoint.dat','core.1187','tmp_8xQ2','dump.rdb','heap.hprof','sock'];
+const PT={
+ zombie:{cmd:'[sh] <defunct>',hp:[9,16],d:[2,4],from:1},
+ orphan:{cmd:'rsync --daemon --no-detach',hp:[15,24],d:[3,6],from:1},
+ leak:{cmd:'java -Xmx8g -jar report-svc.jar',hp:[22,34],d:[4,8],from:2},
+ cron:{cmd:'python3 etl_backfill.py --all',hp:[30,44],d:[6,10],from:3},
+ fork:{cmd:'forkd --workers=auto',hp:[34,48],d:[6,11],from:4,spawn:1},
+ boss:{cmd:'kpanicd/0',hp:[170,170],d:[10,16],from:99}
+};
+const LOGS=[
+ 'WARN replica lag 41s, retrying\nWARN replica lag 58s, retrying\nERROR replica unreachable, promoting standby (aborted)',
+ 'note from previous on-call: do NOT restart the leak job before 6pm. or after. honestly just kill it.',
+ 'logrotate: error: skipping "/var/log/ingest.log" because parent directory has insecure permissions',
+ 'TODO(ops): someone left a fork daemon running in vol4. it multiplies when poked.',
+ 'backup 2026-12-14T02:00Z ... OK\nbackup 2026-12-15T02:00Z ... FAILED (no space left on device)',
+ 'sleeping processes are harmless until you start shooting in their directory. -k',
+ '.swap files give memory back. .patch files make your kills hit harder. keep a swap in ~ for later.'
+];
+let S=null;
+
+function newVol(L){
+ const n=5+L*2,d=[{n:'vol'+L,p:-1,k:[],f:[],ps:[],seen:true,lock:false}];
+ for(let i=1;i<n;i++){
+  let p;do{p=R(0,d.length-1)}while(d[p].k.length>=3);
+  let nm;do{nm=pick(DIRN)}while(d[p].k.some(c=>d[c].n===nm));
+  d.push({n:nm,p,k:[],f:[],ps:[],seen:false,lock:false});d[p].k.push(i);
+ }
+ const dep=i=>d[i].p<0?0:1+dep(d[i].p);
+ let best=0;d.forEach((x,i)=>{if(!x.k.length&&(dep(i)>dep(best)||(dep(i)===dep(best)&&Math.random()<.5)))best=i});
+ const mi=d.length;
+ d.push({n:L<LAST?'vol'+(L+1):'core',p:best,k:[],f:[],ps:[],seen:false,lock:false,mount:L<LAST,core:L===LAST});d[best].k.push(mi);
+ // lock a directory on the path to the mount
+ const path=[];for(let i=best;i>0;i=d[i].p)path.push(i);
+ if(L>=2&&path.length){
+  const li=pick(path),sub=new Set();const walk=i=>{sub.add(i);d[i].k.forEach(walk)};walk(li);
+  const ok=d.map((_,i)=>i).filter(i=>i>0&&!sub.has(i)&&!d[i].mount&&!d[i].core);
+  if(ok.length){d[li].lock=true;d[pick(ok)].f.push({n:'ops-token.key',t:'key',sz:'4.0K'})}
+ }
+ // processes and files
+ const types=Object.keys(PT).filter(t=>PT[t].from<=L);
+ d.forEach((x,i)=>{
+  if(i===0||x.mount)return;
+  if(x.core){x.ps.push(mkProc('boss',L,'R'));return}
+  const r=Math.random(),c=r<.35?0:r<.8?1:2;
+  for(let j=0;j<c+(x.lock?1:0);j++)x.ps.push(mkProc(pick(types),L,Math.random()<.5?'S':'R'));
+  if(Math.random()<.35)x.f.push({n:'swap'+R(0,9)+'.swap',t:'swap',sz:R(12,32)+'M'});
+  if(Math.random()<.08)x.f.push({n:'hotfix-'+R(100,999)+'.patch',t:'patch',sz:R(2,40)+'K'});
+  if(Math.random()<.5)x.f.push({n:pick(JUNK),t:'junk',sz:R(1,900)+pick(['K','M'])});
+  if(Math.random()<.25)x.f.push({n:pick(['ops-notes.log','handover.log','cron.log']),t:'log',txt:pick(LOGS),sz:R(1,12)+'K'});
+ });
+ const mp='/srv/'+pathOf(d,best)+'/'+d[mi].n;
+ let hi=R(1,d.length-2);while(d[hi].mount||d[hi].core)hi=1;
+ d[hi===0?1:hi].f.push({n:'migration.log',t:'log',sz:'2.1K',txt:L<LAST?`[migrate] vol${L} -> vol${L+1}: mounted at ${mp}`:`[kernel] panic source traced to ${mp}\n[kernel] run fsck there once kpanicd is gone`});
+ return d;
+}
+function mkProc(t,L,st){const p=PT[t],m=1+.15*(L-1);const hp=Math.round(R(p.hp[0],p.hp[1])*(t==='boss'?1:m));return{pid:R(1100,32700),t,hp,max:hp,st}}
+function pathOf(d,i){const a=[];for(;i>=0;i=d[i].p)a.unshift(d[i].n);return a.join('/')}
+
+function newGame(){
+ S={L:1,v:newVol(1),cwd:0,mem:64,max:64,priv:1,keys:0,home:[],kills:0,turns:0,dead:false,won:false,hist:[]};
+ banner();save();
+}
+const cur=()=>S.v[S.cwd];
+const cwdPath=()=>'/srv/'+pathOf(S.v,S.cwd);
+function prompt(){pr.textContent=`${USER}@${HOST}:${S.dead?'~':cwdPath()}$ `}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
+function score(){return S.kills*10+(S.L-1)*50+(S.won?250:0)}
+function bestScore(){try{return+localStorage.getItem(BEST)||0}catch(e){return 0}}
+function setBest(){try{if(score()>bestScore())localStorage.setItem(BEST,score())}catch(e){}}
+
+function banner(){
+ const t=new Date();
+ P(`Last login: ${t.toDateString()} ${t.toTimeString().slice(0,8)} from 10.0.4.${R(10,240)}`,'d');
+ P(`Ticket OPS-4471 (P2): storage cluster degraded on ${HOST}.`,'w');
+ P(`Work down through vol1 to vol${LAST}, stop runaway processes, then run fsck on the core.`);
+ P(`Type 'help' for the maintenance command reference.`,'d');
+}
+
+// ---------- combat ----------
+function hurt(p,why){
+ const t=PT[p.t],dm=R(t.d[0],t.d[1]);S.mem-=dm;
+ P(`warn: pid ${p.pid} (${t.cmd.split(' ')[0]}) ${why} ${dm}M of session memory [mem ${Math.max(0,S.mem)}/${S.max}M]`,'w');
+}
+function retaliate(chance){
+ for(const p of cur().ps)if(p.st==='R'&&Math.random()<chance){hurt(p,'allocated');if(S.mem<=0)return die()}
+}
+function die(){
+ S.dead=true;setBest();
+ P(`Out of memory: Killed process ${R(800,999)} (sshd) total-vm:${S.max}M`,'e');
+ P(`Connection to ${HOST} closed by remote host.`,'e');
+ P(`session summary: ${S.kills} processes stopped, reached vol${S.L}, ${score()} pts (best ${bestScore()}).`,'d');
+ P(`Type 'login' to reconnect.`,'d');
+ return true;
+}
+function endTurn(chance){S.turns++;if(retaliate(chance))return;}
+
+// ---------- commands ----------
+function findChild(name){const d=cur();return d.k.find(i=>S.v[i].n===name)}
+function findFile(name,where){return(where||cur().f).findIndex(f=>f.n===name)}
+
+const C={
+ help(){[
+  'maintenance command reference',
+  '  ls [~]          list this directory, or your home stash',
+  '  cd <dir>        change directory (.. up, / or no arg for volume root)',
+  '  ps              list processes in this directory',
+  '  kill <pid>      stop a process (it may fight back)',
+  '  cat <file>      read a file',
+  '  cp <file> ~     copy a file to your home stash for later',
+  '  apply <file>    apply a .patch, attach a .swap, load a .key',
+  '  top             session memory, privileges, progress',
+  '  df              volume progress',
+  '  tree            map of directories you have visited',
+  '  fsck            final repair, run it in the core directory',
+  '  clear  history  login (new session)',
+  '  Esc             switch to log view and back'
+ ].forEach((l,i)=>P(l,i?'':'h'))},
+ ls(a){
+  if(a[0]==='~'||a[0]==='~/'){if(!S.home.length)return P('(empty)','d');S.home.forEach(f=>P(`-rw-r--r-- 1 ops  ops  ${f.sz.padStart(5)} ${f.n}`));return}
+  const d=cur();P(`total ${d.k.length+d.f.length}`,'d');
+  d.k.forEach(i=>{const c=S.v[i];
+   if(c.lock)print(`drwx------ 2 root root  4.0K <span class="e">${esc(c.n)}/</span>`);
+   else if(c.mount)print(`drwxr-xr-x 9 root root  4.0K <span class="a">${esc(c.n)}/</span> <span class="d">(mount)</span>`);
+   else print(`drwxr-xr-x ${c.k.length+2} ops  ops   4.0K <span class="a">${esc(c.n)}/</span>`)});
+  d.f.forEach(f=>{const cl=f.t==='swap'||f.t==='patch'?'o':f.t==='key'?'w':'';print(`-rw-r--r-- 1 ops  ops  ${esc(f.sz.padStart(5))} <span class="${cl}">${esc(f.n)}</span>`)});
+ },
+ cd(a){
+  let tgt=a[0];
+  if(!tgt||tgt==='/'||tgt==='~'){return move(0)}
+  const parts=tgt.split('/').filter(Boolean);
+  let i=S.cwd;
+  for(const p of parts){
+   if(p==='..'){if(S.v[i].p<0)return P(`cd: already at volume root`,'d');i=S.v[i].p;continue}
+   if(p==='.')continue;
+   const k=S.v[i].k.find(j=>S.v[j].n===p);
+   if(k===undefined)return P(`bash: cd: ${tgt}: No such file or directory`,'e');
+   if(S.v[k].lock){
+    if(S.keys>0){S.keys--;S.v[k].lock=false;P(`sudo: authenticated with cached ops token`,'o')}
+    else return P(`bash: cd: ${p}: Permission denied`,'e');
+   }
+   i=k;
+  }
+  move(i);
+ },
+ pwd(){P(cwdPath())},
+ ps(){
+  const d=cur();P('  PID STAT  %CPU COMMAND','d');
+  if(!d.ps.length)return P('(no user processes in this directory)','d');
+  d.ps.forEach(p=>print(`<span class="${p.st==='R'?'w':''}">${String(p.pid).padStart(5)} ${p.st}    ${(p.hp+'.'+R(0,9)).padStart(5)} ${esc(PT[p.t].cmd)}</span>`));
+ },
+ kill(a){
+  const id=+(a.find(x=>/^\d+$/.test(x)));if(!id)return P('kill: usage: kill <pid>','e');
+  const d=cur(),p=d.ps.find(x=>x.pid===id);if(!p)return P(`bash: kill: (${id}) - No such process`,'e');
+  if(d.ps.some(x=>x.st==='S'))P(`[watchdog] activity detected, ${d.ps.filter(x=>x.st==='S').length} sleeping process(es) woke up`,'w');
+  d.ps.forEach(x=>x.st='R');
+  let dm=R(7,12)+3*(S.priv-1),crit=Math.random()<.12;if(crit)dm*=2;
+  const was=p.hp;p.hp-=dm;
+  if(p.hp<=0){
+   d.ps.splice(d.ps.indexOf(p),1);S.kills++;
+   P(`[${p.pid}]+  ${crit?'Killed':'Terminated'}  ${PT[p.t].cmd}`,'o');
+   if(p.t==='boss'){P(`[kernel] kpanicd exited. core volume quiesced. run fsck.`,'o')}
+   else if(Math.random()<.3){const f=Math.random()<.25?{n:'hotfix-'+R(100,999)+'.patch',t:'patch',sz:R(2,40)+'K'}:{n:'swap'+R(0,9)+'.swap',t:'swap',sz:R(12,32)+'M'};d.f.push(f);P(`note: ${p.pid} left ${f.n} behind`,'d')}
+  }else{
+   P(`kill: sent ${crit?'SIGKILL':'SIGTERM'} to ${p.pid}, %CPU ${was}->${p.hp}`);
+   if(PT[p.t].spawn&&!p.sp&&Math.random()<.5){p.sp=1;const c=mkProc('fork',S.L,'R');c.hp=c.max=Math.round(c.hp/2);d.ps.push(c);P(`[watchdog] ${p.pid} forked child ${c.pid}`,'w')}
+  }
+  endTurn(.6);
+ },
+ cat(a){
+  const f=cur().f[findFile(a[0])]||S.home[findFile(a[0],S.home)];
+  if(!a[0])return P('cat: missing operand','e');
+  if(!f)return P(`cat: ${a[0]}: No such file or directory`,'e');
+  if(f.t==='log')return f.txt.split('\n').forEach(l=>P(l));
+  if(f.t==='key')return P('-----BEGIN OPS TOKEN-----  (apply it to cache sudo access)','d');
+  P(Array.from({length:3},()=>Array.from({length:48},()=>pick('ʘ▒░@#%&*~?=+.:')).join('')).join('\n'),'d');
+ },
+ cp(a){
+  const i=findFile(a[0]);if(i<0)return P(`cp: cannot stat '${a[0]||''}': No such file or directory`,'e');
+  if(a[1]!=='~'&&a[1]!=='~/')return P('cp: usage: cp <file> ~','e');
+  if(S.home.length>=6)return P('cp: ~: Disk quota exceeded (6 files)','e');
+  S.home.push(cur().f.splice(i,1)[0]);P(`'${a[0]}' -> '/home/ops/${a[0]}'`,'d');endTurn(.4);
+ },
+ rm(a){const i=findFile(a[0]);if(i<0)return P(`rm: cannot remove '${a[0]||''}': No such file or directory`,'e');cur().f.splice(i,1)},
+ apply(a){
+  let src=cur().f,i=findFile(a[0]);if(i<0){src=S.home;i=findFile(a[0],src)}
+  if(i<0)return P(`apply: ${a[0]||''}: No such file`,'e');
+  const f=src[i];
+  if(f.t==='swap'){const g=Math.min(S.max-S.mem,parseInt(f.sz));S.mem+=g;P(`swapon: ${f.n} attached, +${g}M [mem ${S.mem}/${S.max}M]`,'o')}
+  else if(f.t==='patch'){S.priv++;P(`patching... done. privilege level ${S.priv} (kill effectiveness up)`,'o')}
+  else if(f.t==='key'){S.keys++;P('token cached. sudo will use it for the next locked directory.','o')}
+  else return P(`apply: ${f.n}: unsupported format`,'e');
+  src.splice(i,1);endTurn(.5);
+ },
+ top(){
+  const bar=Math.round(S.mem/S.max*20);
+  print(`mem  [<span class="${S.mem<S.max/3?'e':'o'}">${'|'.repeat(Math.max(0,bar))}</span>${' '.repeat(20-Math.max(0,bar))}] ${S.mem}/${S.max}M`);
+  P(`priv level ${S.priv}   tokens ${S.keys}   stash ${S.home.length}/6`);
+  P(`volume vol${S.L}/${LAST}   processes stopped ${S.kills}   uptime ${S.turns} ticks`);
+  P(`tickets closed ${score()}   best ${bestScore()}`,'d');
+ },
+ df(){
+  P('Filesystem      Size  Used Avail Use% Mounted on','d');
+  for(let i=1;i<=LAST;i++){const st=i<S.L?'clean':i===S.L?'degraded':'unchecked';const u=i<S.L?'12%':i===S.L?'97%':'??';P(`/dev/sdb${i}  ${(i*120)+'G'}`.padEnd(16)+`     ${u.padStart(4)} ${('/srv/vol'+i).padEnd(11)} ${st}`,i===S.L?'w':i<S.L?'o':'d')}
+ },
+ tree(){
+  const walk=(i,pre)=>{S.v[i].k.forEach((k,j,arr)=>{const c=S.v[k];const last=j===arr.length-1;
+   const lab=c.seen?c.n+(k===S.cwd?'  <- you':''):c.n+(c.lock?' (locked)':'')+' ?';
+   P(pre+(last?'└── ':'├── ')+lab,k===S.cwd?'h':c.seen?'':'d');if(c.seen)walk(k,pre+(last?'    ':'│   '))})};
+  P('/srv/'+S.v[0].n+(S.cwd===0?'  <- you':''),S.cwd===0?'h':'');walk(0,'');
+ },
+ fsck(){
+  const d=cur();
+  if(!d.core)return P(`fsck: /srv/vol${S.L} is mounted and busy. (the repair target is the core directory on vol${LAST})`,'e');
+  if(d.ps.length)return P('fsck: device busy (kpanicd still running)','e');
+  S.won=true;setBest();
+  ['Phase 1 - Check blocks and sizes','Phase 2 - Check pathnames','Phase 3 - Check connectivity','Phase 4 - Check reference counts','Phase 5 - Check cyl groups'].forEach(l=>P('** '+l));
+  P(`${R(9000,99999)} files, ${R(1e6,9e6)} used, 0 errors. FILE SYSTEM CLEAN`,'o');
+  P(`Ticket OPS-4471 resolved. ${S.kills} processes stopped, ${S.turns} ticks, ${score()} pts (best ${bestScore()}).`,'o');
+  P(`Type 'login' for a new shift.`,'d');
+ },
+ clear(){out.innerHTML=''},
+ history(){S.hist.forEach((h,i)=>P(String(i+1).padStart(5)+'  '+h))},
+ whoami(){P(USER)},
+ uname(){P(`Linux ${HOST} 6.8.0-49-generic #49-Ubuntu SMP x86_64 GNU/Linux`)},
+ date(){P(new Date().toString())},
+ login(){out.innerHTML='';newGame()},
+ exit(){togglePanic()},
+ sudo(a){if(!a.length)return P('usage: sudo command','e');run(a.join(' '),true)},
+};
+C.ll=C.ls;C.dir=C.ls;C.htop=C.top;C.less=C.cat;C.more=C.cat;C.mv=C.cp;C.logout=C.exit;
+
+function move(i){
+ if(i===S.cwd)return;
+ const leaving=cur().ps.filter(p=>p.st==='R');
+ for(const p of leaving)if(Math.random()<.4){hurt(p,'grabbed');if(S.mem<=0){die();return}}
+ const t=S.v[i];
+ if(t.mount){
+  const nv=newVol(S.L+1);S.L++;S.v=nv;S.cwd=0;S.max+=16;S.mem=Math.min(S.max,S.mem+16);
+  P(`mount: /dev/sdb${S.L} on /srv/vol${S.L} type ext4 (rw,relatime)`,'o');
+  P(`[ops] vol${S.L-1} clean. session memory limit raised to ${S.max}M.`,'d');
+  if(S.L===LAST)P(`[kernel] WARNING: kpanicd detected on vol${LAST}. Trace it with migration.log.`,'w');
+  S.turns++;return;
+ }
+ S.cwd=i;t.seen=true;S.turns++;
+ const r=t.ps.filter(p=>p.st==='R').length;
+ if(r)P(`[watchdog] ${r} runnable process(es) in ${cwdPath()}`,'w');
+}
+
+function run(line,quiet){
+ const a=line.trim().split(/\s+/).filter(Boolean);if(!a.length)return;
+ const c=a.shift();
+ if(S.dead&&c!=='login'&&c!=='clear'&&c!=='exit')return P(`bash: ${c}: connection closed. type 'login'`,'e');
+ if(S.won&&!['login','clear','exit','history','top','df','tree','help','date','whoami','uname','ls','ps','pwd','cat'].includes(c))return P(`Ticket closed. Type 'login' for a new shift.`,'d');
+ const f=C[c];if(!f)return P(`${c}: command not found`,'e');
+ f(a);
+}
+
+// ---------- input ----------
+let hi=-1;
+inp.addEventListener('keydown',e=>{
+ if(e.key==='Enter'){
+  const v=inp.value;inp.value='';hi=-1;
+  print(`<span class="d">${esc(pr.textContent)}</span>${esc(v)}`);
+  if(v.trim()){S.hist.push(v);if(S.hist.length>200)S.hist.shift()}
+  run(v);prompt();save();term.scrollTop=term.scrollHeight;
+ }else if(e.key==='ArrowUp'){e.preventDefault();if(!S.hist.length)return;hi=hi<0?S.hist.length-1:Math.max(0,hi-1);inp.value=S.hist[hi]}
+ else if(e.key==='ArrowDown'){e.preventDefault();if(hi<0)return;hi++;if(hi>=S.hist.length){hi=-1;inp.value=''}else inp.value=S.hist[hi]}
+ else if(e.key==='Tab'){e.preventDefault();complete()}
+ else if(e.key==='l'&&e.ctrlKey){e.preventDefault();C.clear()}
+});
+function complete(){
+ const v=inp.value,parts=v.split(' '),w=parts[parts.length-1];
+ let opts;
+ if(parts.length===1)opts=Object.keys(C);
+ else if(parts[0]==='kill')opts=cur().ps.map(p=>String(p.pid));
+ else if(parts[0]==='cd')opts=cur().k.map(i=>S.v[i].n+'/').concat(['../']);
+ else opts=cur().f.map(f=>f.n).concat(S.home.map(f=>f.n));
+ const m=opts.filter(o=>o.startsWith(w));
+ if(m.length===1){parts[parts.length-1]=m[0]+(m[0].endsWith('/')?'':' ');inp.value=parts.join(' ')}
+ else if(m.length>1){print(`<span class="d">${esc(pr.textContent)}</span>${esc(v)}`);P(m.join('  '))
+  let p=m[0];for(const o of m)while(!o.startsWith(p))p=p.slice(0,-1);parts[parts.length-1]=p;inp.value=parts.join(' ')}
+}
+document.addEventListener('mouseup',()=>{if(!document.body.classList.contains('panic')&&!getSelection().toString())inp.focus()});
+
+// ---------- log view (boss key) ----------
+const SVC=['ingest','pgbouncer','nginx','node_exporter','backup-agent','kubelet','etcd'];
+function fakeLog(){
+ const t=new Date(),ts=t.toDateString().slice(4,10)+' '+t.toTimeString().slice(0,8),s=pick(SVC);
+ const m=pick([()=>`batch ${R(40000,49999)} committed rows=${R(200,4000)} dur=${R(40,900)}ms`,()=>`GET /healthz 200 ${R(1,9)}ms`,()=>`checkpoint complete: wrote ${R(100,9000)} buffers (${(Math.random()*9).toFixed(1)}%)`,()=>`pool stats: active=${R(4,60)} idle=${R(0,30)} waiting=0`,()=>`rotating segment 0000000${R(1,9)}000000${R(10,99)}`,()=>`lease renewed for node-${R(1,12)}`,()=>`scrape ok targets=${R(30,48)} dur=${R(80,400)}ms`,()=>`uploaded chunk ${R(1,999)}/1024 to s3://backups/${HOST}`]);
+ return `${ts} ${HOST} ${s}[${R(800,32000)}]: ${m()}`;
+}
+let lt=null;
+function tick(){const d=document.createElement('div');d.textContent=fakeLog();logv.appendChild(d);while(logv.childNodes.length>400)logv.removeChild(logv.firstChild);logv.scrollTop=logv.scrollHeight;lt=setTimeout(tick,R(150,1400))}
+let savedTitle='';
+function togglePanic(){
+ const on=document.body.classList.toggle('panic');
+ if(on){savedTitle=document.title;document.title=`${USER}@${HOST}: journalctl -f`;if(!logv.childNodes.length)for(let i=0;i<60;i++){const d=document.createElement('div');d.textContent=fakeLog();logv.appendChild(d)}tick();inp.blur()}
+ else{clearTimeout(lt);document.title=savedTitle;inp.focus()}
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();togglePanic()}else if(document.body.classList.contains('panic')&&e.key==='c'&&e.ctrlKey){togglePanic()}});
+
+// ambient cron noise
+setInterval(()=>{if(!document.body.classList.contains('panic')&&Math.random()<.35&&S&&!S.dead)P(pick([`[cron] logrotate: rotated ${R(1,6)} files`,`[cron] run-parts /etc/cron.hourly OK`,`Broadcast message from root: scheduled maintenance window tonight 23:00`,`[systemd] Started Daily apt download activities.`]),'d')},60000);
+
+// ---------- boot ----------
+try{S=JSON.parse(localStorage.getItem(KEY))}catch(e){S=null}
+if(S&&S.v){P(`Last login: ${new Date().toDateString()} (session restored)`,'d');P(`OPS-4471 in progress: vol${S.L}/${LAST}, mem ${S.mem}/${S.max}M. 'help' for commands.`,'d');if(S.dead)P(`Previous session was closed. Type 'login'.`,'d')}
+else newGame();
+prompt();inp.focus();
+}
+</script>
+</body>
+</html>

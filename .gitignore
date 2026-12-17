@@ -1,0 +1,10 @@
+# Wrangler and Node
+.wrangler/
+node_modules/
+.dev.vars
+.env*
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
